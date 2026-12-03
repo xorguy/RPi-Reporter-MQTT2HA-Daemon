@@ -362,7 +362,7 @@ We occasionaly have reports of users with more than one RPi on their network but
 
 Most often fix: _reboot the missing RPi._
 
-When you remove a sensor from Home Assistant it tells the MQTT broker to 'forget' everything it knows about the RPi. Some of the information is actually `stored by the MQTT broker` so it is available while the RPi is offline. Our Daemon script only broadcasts this `stored` information when it is first started. As a result the RPi will not re-appear after delete from Home Assistant until you reboot the RPi in question. (or, alternatively, stop then restart the script.). You may find reboot easier to do.
+When you remove a sensor from Home Assistant it tells the MQTT broker to 'forget' everything it knows about the RPi. Some of the information is actually `stored by the MQTT broker` so it is available while the RPi is offline. Our Daemon script broadcasts this `stored` information when it starts, each time it (re)connects to the MQTT broker and each time Home Assistant announces it is online (birth message on `{discovery_prefix}/status`). As a result a deleted RPi re-appears after the next Home Assistant restart, or right away if you restart the script.
 
 To reboot:
 

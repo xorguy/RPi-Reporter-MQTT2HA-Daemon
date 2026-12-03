@@ -48,4 +48,8 @@ ENV PYTHONUNBUFFERED=1 \
 # nobody:nogroup - config.ini must be readable by gid 65534 (root:65534 0640)
 USER 65534:65534
 
+# heartbeat file in the /tmp tmpfs, written by the daemon after each report while MQTT is connected
+HEALTHCHECK --interval=60s --timeout=10s --start-period=120s --retries=3 \
+    CMD ["/usr/bin/python3", "/opt/rpi-reporter/ISP-RPi-mqtt-daemon.py", "--healthcheck"]
+
 ENTRYPOINT ["/usr/bin/python3", "-u", "/opt/rpi-reporter/ISP-RPi-mqtt-daemon.py", "-c", "/etc/rpi-reporter"]

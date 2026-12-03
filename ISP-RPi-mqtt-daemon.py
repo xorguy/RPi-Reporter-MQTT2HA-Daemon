@@ -14,6 +14,7 @@ import ssl
 import struct
 import subprocess
 import sys
+import threading
 import traceback
 from collections import OrderedDict
 from configparser import ConfigParser
@@ -31,7 +32,7 @@ signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 # getNumberOfAvailableUpdates(): the daemon itself never loads the package cache
 apt_available = importlib.util.find_spec('apt') is not None
 
-script_version = "2.2.0"
+script_version = "2.4.0"
 script_name = 'ISP-RPi-mqtt-daemon.py'
 script_info = '{} v{}'.format(script_name, script_version)
 project_name = 'RPi Reporter MQTT2HA Daemon'
@@ -110,7 +111,36 @@ parser.add_argument(
     "-s", "--stall", help="TEST: report only the first time", action="store_true")
 parser.add_argument("-c", '--config_dir',
                     help='set directory where config.ini is located', default=sys.path[0])
+parser.add_argument(
+    "--healthcheck", help="container health probe: exit 0 if the daemon reported recently, 1 otherwise",
+    action="store_true")
 parse_args = parser.parse_args()
+
+# heartbeat file written by the daemon after each report while MQTT is connected;
+# it holds the epoch time after which the daemon is considered unhealthy
+health_file = os.environ.get('RPI_HEALTH_FILE', '/tmp/rpi-reporter.health')
+
+
+def run_healthcheck():
+    try:
+        deadline = float(read_text_plain(health_file))
+    except (OSError, ValueError):
+        print('unhealthy: no valid heartbeat in {}'.format(health_file))
+        return 1
+    if time() > deadline:
+        print('unhealthy: last heartbeat expired {:.0f}s ago'.format(time() - deadline))
+        return 1
+    print('healthy')
+    return 0
+
+
+def read_text_plain(fspec):
+    with open(fspec) as f:
+        return f.read().strip()
+
+
+if parse_args.healthcheck:
+    sys.exit(run_healthcheck())
 
 config_dir = parse_args.config_dir
 opt_debug = parse_args.debug
@@ -135,6 +165,12 @@ if opt_stall:
 
 mqtt_client_connected = False
 
+# set by the MQTT thread, served by the main loop: discovery and values must be
+# sent again (broker reconnect, or Home Assistant restarted)
+republish_requested = threading.Event()
+# time given to Home Assistant to subscribe to the state topic after discovery
+republish_settle_in_seconds = 3
+
 
 def on_connect(client, userdata, flags, reason_code, properties):
     global mqtt_client_connected
@@ -149,6 +185,10 @@ def on_connect(client, userdata, flags, reason_code, properties):
     publishOnlineStatus()
     # older versions left a retained status on the command topic, clear it
     client.publish(legacy_command_status_topic, payload=None, retain=True)
+    # the broker may have lost (or restored stale) retained discovery configs
+    republish_requested.set()
+    # Home Assistant announces itself here each time it connects to the broker
+    client.subscribe(ha_status_topic)
 
     # -------------------------------------------------------------------------
     # Commands Subscription
@@ -170,6 +210,11 @@ def on_disconnect(client, userdata, flags, reason_code, properties):
 
 
 def on_message(client, userdata, message):
+    if message.topic == ha_status_topic:
+        if message.payload == b'online':
+            print_line('* Home Assistant is online', verbose=True)
+            republish_requested.set()
+        return
     command = message.topic.split('/')[-1]
     if command == 'status':
         return
@@ -872,6 +917,8 @@ sensor_base_topic = '{}/sensor/{}'.format(base_topic, sensor_name)
 command_base_topic = '{}/command/{}'.format(base_topic, sensor_name)
 # single availability topic (LWT) shared by all entities
 availability_topic = '{}/status'.format(sensor_base_topic)
+# Home Assistant birth message
+ha_status_topic = '{}/status'.format(discovery_prefix)
 legacy_command_status_topic = '{}/status'.format(command_base_topic)
 lwt_online_val = 'online'
 lwt_offline_val = 'offline'
@@ -1063,56 +1110,62 @@ for command in commands:
 values_topic_rel = '{}/{}'.format('~', K_LD_MONITOR)
 values_topic = '{}/{}'.format(sensor_base_topic, K_LD_MONITOR)
 
-for [sensor, params] in detectorValues.items():
-    discovery_topic = '{}/{}/{}/{}/config'.format(discovery_prefix,
-                                                  params['topic_category'], sensor_name, sensor)
-    payload = OrderedDict()
-    if 'no_title_prefix' in params:
-        payload['name'] = "{}".format(params['title'].title())
-    else:
-        payload['name'] = "{} {}".format(
-            sensor_name.title(), params['title'].title())
-    payload['uniq_id'] = "{}_{}".format(uniqID, sensor.lower())
-    if 'device_class' in params:
-        payload['dev_cla'] = params['device_class']
-    if 'state_class' in params:
-        payload['stat_cla'] = params['state_class']
-    if 'unit' in params:
-        payload['unit_of_measurement'] = params['unit']
-    if 'json_value' in params:
-        payload['stat_t'] = values_topic_rel
-        payload['val_tpl'] = "{{{{ value_json.{}.{} }}}}".format(K_LD_PAYLOAD_NAME, params['json_value'])
-    if 'command' in params:
-        payload['~'] = command_base_topic
-        payload['cmd_t'] = '~/{}'.format(params['command'])
-    else:
-        payload['~'] = sensor_base_topic
-    payload['avty_t'] = availability_topic
-    payload['pl_avail'] = lwt_online_val
-    payload['pl_not_avail'] = lwt_offline_val
-    if 'icon' in params:
-        payload['ic'] = params['icon']
-    if 'json_attr' in params:
-        payload['json_attr_t'] = values_topic_rel
-        payload['json_attr_tpl'] = '{{{{ value_json.{} | tojson }}}}'.format(K_LD_PAYLOAD_NAME)
-    if 'device_ident' in params:
-        payload['dev'] = {
-            'identifiers': ["{}".format(uniqID)],
-            'manufacturer': 'Raspberry Pi (Trading) Ltd.',
-            'name': params['device_ident'],
-            'model': '{}'.format(rpi_model),
-            'sw_version': "{} {}".format(rpi_linux_release, rpi_linux_version)
+def publishDiscovery():
+    for [sensor, params] in detectorValues.items():
+        discovery_topic = '{}/{}/{}/{}/config'.format(discovery_prefix,
+                                                      params['topic_category'], sensor_name, sensor)
+        payload = OrderedDict()
+        if 'no_title_prefix' in params:
+            payload['name'] = "{}".format(params['title'].title())
+        else:
+            payload['name'] = "{} {}".format(
+                sensor_name.title(), params['title'].title())
+        payload['uniq_id'] = "{}_{}".format(uniqID, sensor.lower())
+        if 'device_class' in params:
+            payload['dev_cla'] = params['device_class']
+        if 'state_class' in params:
+            payload['stat_cla'] = params['state_class']
+        if 'unit' in params:
+            payload['unit_of_measurement'] = params['unit']
+        if 'json_value' in params:
+            payload['stat_t'] = values_topic_rel
+            payload['val_tpl'] = "{{{{ value_json.{}.{} }}}}".format(K_LD_PAYLOAD_NAME, params['json_value'])
+        if 'command' in params:
+            payload['~'] = command_base_topic
+            payload['cmd_t'] = '~/{}'.format(params['command'])
+        else:
+            payload['~'] = sensor_base_topic
+        payload['avty_t'] = availability_topic
+        payload['pl_avail'] = lwt_online_val
+        payload['pl_not_avail'] = lwt_offline_val
+        if 'icon' in params:
+            payload['ic'] = params['icon']
+        if 'json_attr' in params:
+            payload['json_attr_t'] = values_topic_rel
+            payload['json_attr_tpl'] = '{{{{ value_json.{} | tojson }}}}'.format(K_LD_PAYLOAD_NAME)
+        if 'device_ident' in params:
+            payload['dev'] = {
+                'identifiers': ["{}".format(uniqID)],
+                'manufacturer': 'Raspberry Pi (Trading) Ltd.',
+                'name': params['device_ident'],
+                'model': '{}'.format(rpi_model),
+                'sw_version': "{} {}".format(rpi_linux_release, rpi_linux_version)
+            }
+        else:
+            payload['dev'] = {
+                'identifiers': ["{}".format(uniqID)],
+            }
+        payload['o'] = {
+            'name': project_name,
+            'sw': script_version,
+            'url': project_url,
         }
-    else:
-        payload['dev'] = {
-            'identifiers': ["{}".format(uniqID)],
-        }
-    payload['o'] = {
-        'name': project_name,
-        'sw': script_version,
-        'url': project_url,
-    }
-    mqtt_client.publish(discovery_topic, json.dumps(payload), 1, retain=True)
+        mqtt_client.publish(discovery_topic, json.dumps(payload), 1, retain=True)
+
+
+publishDiscovery()
+# the first connect is already covered by the announcement above
+republish_requested.clear()
 
 # -----------------------------------------------------------------------------
 #  MQTT Transmit Helper Routines
@@ -1327,6 +1380,19 @@ def update_values():
 reported_first_time = False
 
 
+def write_heartbeat():
+    # tolerate one missed report (2 intervals) plus slack for slow sampling
+    if not mqtt_client_connected:
+        return
+    try:
+        tmp = health_file + '.tmp'
+        with open(tmp, 'w') as f:
+            f.write('{:.0f}'.format(time() + interval_in_minutes * 60 * 2 + 60))
+        os.replace(tmp, health_file)
+    except OSError as exc:
+        print_line('! Heartbeat not written: {}'.format(exc), warning=True)
+
+
 def report_status():
     global reported_first_time
     current_timestamp = datetime.now().astimezone()
@@ -1359,11 +1425,26 @@ next_update_check_time = time() + kUpdateCheckIntervalInSeconds  # first count d
 # now just hang in forever loop until script is stopped externally
 try:
     while True:
+        if republish_requested.is_set():
+            # let a burst of triggers (reconnect + birth message) coalesce
+            sleep(republish_settle_in_seconds)
+            republish_requested.clear()
+            print_line('* Sending discovery and values again', verbose=True)
+            try:
+                publishOnlineStatus()
+                publishDiscovery()
+                sleep(republish_settle_in_seconds)
+                next_report_time = 0.0  # report now
+            except Exception as exc:
+                print_line('! Discovery failed: {}'.format(exc), error=True)
+                print_line(traceback.format_exc(), debug=True)
+
         timeNow = time()
         if timeNow >= next_report_time:
             next_report_time = timeNow + interval_in_minutes * 60
             try:
                 report_status()
+                write_heartbeat()
             except Exception as exc:
                 # never let one failed sample stop the reporting
                 print_line('! Reporting failed: {}'.format(exc), error=True)
@@ -1374,7 +1455,8 @@ try:
             getNumberOfAvailableUpdates()  # and count them!
 
         next_wakeup_time = min(next_report_time, next_update_check_time) if apt_available else next_report_time
-        sleep(max(1.0, next_wakeup_time - time()))
+        # sleeps until the next job, wakes up early on a republish request
+        republish_requested.wait(max(1.0, next_wakeup_time - time()))
 
 except KeyboardInterrupt:
     pass

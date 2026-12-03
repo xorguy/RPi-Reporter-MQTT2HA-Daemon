@@ -1,6 +1,6 @@
 # Running RPi Reporter MQTT2HA Daemon in Docker
 
-Image: [`xorguy/rpi-reporter-mqtt2ha`](https://hub.docker.com/r/xorguy/rpi-reporter-mqtt2ha) (`linux/arm64` only, tags `latest` and the daemon version, e.g. `2.1.0`).
+Image: [`xorguy/rpi-reporter-mqtt2ha`](https://hub.docker.com/r/xorguy/rpi-reporter-mqtt2ha) (`linux/arm64` only, tags `latest` and the daemon version, e.g. `2.4.0`).
 
 Based on the approach of [hostcc/RPi-Reporter-MQTT2HA-Daemon-docker](https://github.com/hostcc/RPi-Reporter-MQTT2HA-Daemon-docker), with tighter privileges.
 
@@ -69,6 +69,17 @@ Add `-v` or `-d` after the image name for verbose / debug output.
 Docker's default seccomp and AppArmor profiles stay active; the container is **not** privileged and does **not** need `systempaths=unconfined` (the Pi model is read from `/proc/cpuinfo` when `/proc/device-tree` is masked).
 
 `RPI_HOST_ROOT=/host` (set in the image) tells the daemon where the host paths are mounted.
+
+## Health check
+
+The image has a built-in `HEALTHCHECK` (every 60 s, unhealthy after 3 failures). The daemon writes a heartbeat file in `/tmp` after each report, only while connected to the broker; the probe (`ISP-RPi-mqtt-daemon.py --healthcheck`) fails when the heartbeat is missing or older than two report intervals + 60 s. It needs the writable `/tmp` tmpfs (already in the setup above).
+
+```shell
+docker inspect --format '{{.State.Health.Status}}' rpi-reporter   # starting / healthy / unhealthy
+docker ps --filter health=unhealthy
+```
+
+Docker only marks the container; to restart it automatically use e.g. `willfarrell/autoheal`, or monitor with Uptime Kuma (Docker container monitor) / cAdvisor / Prometheus.
 
 ## Limitations
 
