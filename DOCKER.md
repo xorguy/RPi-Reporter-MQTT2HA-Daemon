@@ -1,6 +1,6 @@
 # Running RPi Reporter MQTT2HA Daemon in Docker
 
-Image: [`xorguy/rpi-reporter-mqtt2ha`](https://hub.docker.com/r/xorguy/rpi-reporter-mqtt2ha) (`linux/arm64` only, tags `latest` and the daemon version, e.g. `2.4.0`).
+Image: [`xorguy/rpi-reporter-mqtt2ha`](https://hub.docker.com/r/xorguy/rpi-reporter-mqtt2ha) (`linux/arm64` only, tags `latest` and the daemon version, e.g. `2.5.0`).
 
 Based on the approach of [hostcc/RPi-Reporter-MQTT2HA-Daemon-docker](https://github.com/hostcc/RPi-Reporter-MQTT2HA-Daemon-docker), with tighter privileges.
 

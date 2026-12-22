@@ -32,7 +32,7 @@ signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 # getNumberOfAvailableUpdates(): the daemon itself never loads the package cache
 apt_available = importlib.util.find_spec('apt') is not None
 
-script_version = "2.4.0"
+script_version = "2.5.0"
 script_name = 'ISP-RPi-mqtt-daemon.py'
 script_info = '{} v{}'.format(script_name, script_version)
 project_name = 'RPi Reporter MQTT2HA Daemon'
@@ -170,6 +170,18 @@ mqtt_client_connected = False
 republish_requested = threading.Event()
 # time given to Home Assistant to subscribe to the state topic after discovery
 republish_settle_in_seconds = 3
+# set by the MQTT thread: a retained discovery config is not the one we sent, e.g.
+# overwritten by an older daemon still running on this host
+discovery_overwritten = threading.Event()
+# minimum time between two repairs, so two daemons never fight in a tight loop
+discovery_repair_interval_in_seconds = 5 * 60
+# discovery is also sent periodically, for changes we can't see (e.g. bridged brokers);
+# Home Assistant ignores unchanged configs
+discovery_resend_interval_in_seconds = 60 * 60
+# wakes up the main loop, set together with any of the requests above
+wake_up = threading.Event()
+# discovery topic -> payload, as last sent by us
+sent_discovery = {}
 
 
 def on_connect(client, userdata, flags, reason_code, properties):
@@ -187,8 +199,11 @@ def on_connect(client, userdata, flags, reason_code, properties):
     client.publish(legacy_command_status_topic, payload=None, retain=True)
     # the broker may have lost (or restored stale) retained discovery configs
     republish_requested.set()
+    wake_up.set()
     # Home Assistant announces itself here each time it connects to the broker
     client.subscribe(ha_status_topic)
+    # our own discovery configs, to notice when something else overwrites them
+    client.subscribe(own_discovery_topics)
 
     # -------------------------------------------------------------------------
     # Commands Subscription
@@ -214,6 +229,10 @@ def on_message(client, userdata, message):
         if message.payload == b'online':
             print_line('* Home Assistant is online', verbose=True)
             republish_requested.set()
+            wake_up.set()
+        return
+    if mqtt.topic_matches_sub(own_discovery_topics, message.topic):
+        check_discovery(message)
         return
     command = message.topic.split('/')[-1]
     if command == 'status':
@@ -227,6 +246,24 @@ def on_message(client, userdata, message):
         print_line('* Invalid Command "{}" received.'.format(command), error=True)
         return
     run_command(command, commands[command])
+
+
+def check_discovery(message):
+    expected = sent_discovery.get(message.topic)
+    # empty payload: entity deleted on purpose (e.g. from Home Assistant), not an overwrite
+    if expected is None or not message.payload or message.payload == expected.encode('utf-8'):
+        return
+    if discovery_overwritten.is_set():
+        return  # already reported, repair pending
+    try:
+        origin = json.loads(message.payload).get('o') or {}
+        sender = '{} {}'.format(origin['name'], origin['sw'])
+    except (ValueError, AttributeError, KeyError, TypeError):
+        sender = 'unknown sender, maybe a daemon older than v2.0.0'
+    print_line('! Discovery config {} was overwritten ({}), is another daemon running for this host?'.format(
+        message.topic, sender), warning=True, sd_notify=True)
+    discovery_overwritten.set()
+    wake_up.set()
 
 
 def run_command(command, argv):
@@ -919,6 +956,8 @@ command_base_topic = '{}/command/{}'.format(base_topic, sensor_name)
 availability_topic = '{}/status'.format(sensor_base_topic)
 # Home Assistant birth message
 ha_status_topic = '{}/status'.format(discovery_prefix)
+# discovery configs of all our entities: {prefix}/{sensor|button}/{sensor_name}/{entity}/config
+own_discovery_topics = '{}/+/{}/+/config'.format(discovery_prefix, sensor_name)
 legacy_command_status_topic = '{}/status'.format(command_base_topic)
 lwt_online_val = 'online'
 lwt_offline_val = 'offline'
@@ -1160,7 +1199,9 @@ def publishDiscovery():
             'sw': script_version,
             'url': project_url,
         }
-        mqtt_client.publish(discovery_topic, json.dumps(payload), 1, retain=True)
+        discovery_payload = json.dumps(payload)
+        sent_discovery[discovery_topic] = discovery_payload
+        mqtt_client.publish(discovery_topic, discovery_payload, 1, retain=True)
 
 
 publishDiscovery()
@@ -1421,14 +1462,25 @@ kUpdateCheckIntervalInSeconds = (check_interval_in_hours * 60 * 60)
 
 next_report_time = 0.0
 next_update_check_time = time() + kUpdateCheckIntervalInSeconds  # first count done at startup
+next_discovery_time = time() + discovery_resend_interval_in_seconds  # first one sent at startup
+next_repair_time = 0.0
 
 # now just hang in forever loop until script is stopped externally
 try:
     while True:
+        # cleared before looking at the requests, so none can be missed
+        wake_up.clear()
+
+        if discovery_overwritten.is_set() and time() >= next_repair_time:
+            next_repair_time = time() + discovery_repair_interval_in_seconds
+            republish_requested.set()
+
         if republish_requested.is_set():
             # let a burst of triggers (reconnect + birth message) coalesce
             sleep(republish_settle_in_seconds)
             republish_requested.clear()
+            discovery_overwritten.clear()
+            next_discovery_time = time() + discovery_resend_interval_in_seconds
             print_line('* Sending discovery and values again', verbose=True)
             try:
                 publishOnlineStatus()
@@ -1440,6 +1492,13 @@ try:
                 print_line(traceback.format_exc(), debug=True)
 
         timeNow = time()
+        if timeNow >= next_discovery_time:
+            next_discovery_time = timeNow + discovery_resend_interval_in_seconds
+            # while disconnected it would only pile up, it is sent on reconnect anyway
+            if mqtt_client_connected:
+                print_line('* Periodic discovery', verbose=True)
+                publishDiscovery()
+
         if timeNow >= next_report_time:
             next_report_time = timeNow + interval_in_minutes * 60
             try:
@@ -1454,9 +1513,13 @@ try:
             next_update_check_time = timeNow + kUpdateCheckIntervalInSeconds
             getNumberOfAvailableUpdates()  # and count them!
 
-        next_wakeup_time = min(next_report_time, next_update_check_time) if apt_available else next_report_time
-        # sleeps until the next job, wakes up early on a republish request
-        republish_requested.wait(max(1.0, next_wakeup_time - time()))
+        next_wakeup_time = min(next_report_time, next_discovery_time)
+        if apt_available:
+            next_wakeup_time = min(next_wakeup_time, next_update_check_time)
+        if discovery_overwritten.is_set():
+            next_wakeup_time = min(next_wakeup_time, next_repair_time)
+        # sleeps until the next job, wakes up early on a request from the MQTT thread
+        wake_up.wait(max(1.0, next_wakeup_time - time()))
 
 except KeyboardInterrupt:
     pass
