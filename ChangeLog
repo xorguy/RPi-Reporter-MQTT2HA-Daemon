@@ -1,5 +1,19 @@
 # ChangeLog
 
+Tue, 22 Dec 2026 12:00:00 +0100 v2.5.0 (fork: xorguy)
+
+- Fix: watch our own retained MQTT discovery configs; when something else overwrites them (e.g. a pre-2.0 daemon still running, which has no `state_class`) log a warning and send them again, at most every 5 minutes
+- MQTT discovery is also sent every hour (bridged brokers, missed Home Assistant birth message)
+
+Thu, 03 Dec 2026 12:00:00 +0100 v2.4.0 (fork: xorguy)
+
+- Docker: add `HEALTHCHECK`; daemon writes a heartbeat file after each report while MQTT is connected, new `--healthcheck` option probes it
+
+Fri, 27 Nov 2026 12:00:00 +0100 v2.3.0 (fork: xorguy)
+
+- Fix: MQTT discovery is sent again on every broker (re)connect, not only at startup
+- Fix: listen to the Home Assistant birth message (`<discovery_prefix>/status` = `online`) and send availability, discovery and current values again (no more container restarts after a HA / broker restart)
+
 Mon, 26 Oct 2026 16:00:00 +0100 v2.2.0 (fork: xorguy)
 
 - Memory: apt update check runs in a short-lived child process, the daemon no longer keeps the apt cache heap (~40 MB -> ~20 MB resident)
